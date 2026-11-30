@@ -1,0 +1,59 @@
+
+name: Build Modified NewTube APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get patch file
+        uses: actions/checkout@v4
+        with:
+          path: patch-holder
+
+      - name: Get NewTube source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: aleixrodriala/newtube
+          ref: v1.17.1
+          submodules: recursive
+          path: project
+
+      - name: Apply gesture modifications
+        run: |
+          git -C project apply --check ../patch-holder/NewTube-gesture-enhancement.patch
+          git -C project apply ../patch-holder/NewTube-gesture-enhancement.patch
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-37"
+
+      - name: Build debug APK
+        working-directory: project
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :smarttubetv:assembleStmobileDebug
+
+      - name: Upload APK files
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewTube-Gesture-Enhanced-APK
+          path: project/smarttubetv/build/outputs/renamed_apks/stmobileDebug/*.apk
+          if-no-files-found: error
+          retention-days: 7
