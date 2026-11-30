@@ -41,9 +41,9 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android SDK 37
-        run: |
-          sdkmanager "platforms;android-37"
+      - name: Install Android SDK
+  run: |
+    sdkmanager --install "platforms;android-37"
 
       - name: Build debug APK
         working-directory: project
