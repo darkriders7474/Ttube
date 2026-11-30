@@ -1,0 +1,403 @@
+--- a/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt
++++ b/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt
+@@ -56,7 +56,10 @@
+      */
+     interface HoldListener {
+         fun onHoldStart(x: Float, y: Float): Boolean
+-        fun onHoldEnd()
++        /** Cumulative horizontal movement from the point where the hold began, in view px. */
++        fun onHoldMove(deltaX: Float)
++        /** A normal lift commits the gesture; cancellation lets the owner roll it back. */
++        fun onHoldEnd(cancelled: Boolean)
+     }
+ 
+     var holdListener: HoldListener? = null
+@@ -65,6 +68,7 @@
+ 
+     /** The finger that holds: its lift ends the hold even while another finger stays down. */
+     private var holdPointerId = MotionEvent.INVALID_POINTER_ID
++    private var holdStartX = 0f
+ 
+     private val contentFrame: AspectRatioFrameLayout = AspectRatioFrameLayout(context)
+     private val subtitleView: SubtitleView = SubtitleView(context)
+@@ -174,26 +178,51 @@
+         if (listener.onHoldStart(e.x, e.y)) {
+             isHolding = true
+             holdPointerId = e.getPointerId(0)
++            holdStartX = e.x
+             // The hold owns this finger now: no swipe-to-minimize, no pinch taking it over.
+             parent?.requestDisallowInterceptTouchEvent(true)
+         }
+     }
+ 
+-    private fun endHold() {
++    private fun endHold(cancelled: Boolean) {
+         if (isHolding) {
+             isHolding = false
+             holdPointerId = MotionEvent.INVALID_POINTER_ID
+-            holdListener?.onHoldEnd()
++            holdListener?.onHoldEnd(cancelled)
+         }
+     }
+ 
+     @SuppressLint("ClickableViewAccessibility")
+     override fun onTouchEvent(ev: MotionEvent): Boolean {
+-        if (isHolding && (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL
+-                    || (ev.actionMasked == MotionEvent.ACTION_POINTER_UP
+-                        && ev.getPointerId(ev.actionIndex) == holdPointerId))) {
++        if (isHolding) {
++            when (ev.actionMasked) {
++                MotionEvent.ACTION_MOVE -> {
++                    val pointerIndex = ev.findPointerIndex(holdPointerId)
++                    if (pointerIndex >= 0) {
++                        holdListener?.onHoldMove(ev.getX(pointerIndex) - holdStartX)
++                    }
++                    gestureDetector.onTouchEvent(ev)
++                    return true
++                }
++                MotionEvent.ACTION_UP -> {
++                    gestureDetector.onTouchEvent(ev)
++                    endHold(false)
++                    return true
++                }
++                MotionEvent.ACTION_CANCEL -> {
++                    gestureDetector.onTouchEvent(ev)
++                    endHold(true)
++                    return true
++                }
++                MotionEvent.ACTION_POINTER_UP -> {
++                    if (ev.getPointerId(ev.actionIndex) == holdPointerId) {
++                        gestureDetector.onTouchEvent(ev)
++                        endHold(false)
++                        return true
++                    }
++                }
++            }
+             gestureDetector.onTouchEvent(ev)
+-            endHold()
+             return true
+         }
+         if (isDoubleTapEnabled) {
+--- a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java
++++ b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java
+@@ -292,6 +292,15 @@
+     private final List<Video> mChapterVideos = new ArrayList<>();
+     /** Shown above the seek bar ONLY while scrubbing: a pill with the time and chapter under the finger. */
+     private TextView mScrubChapterView;
++    /** The playback position at the beginning of the current seek gesture. */
++    private long mScrubStartPosition;
++    private boolean mSeekSummaryShowing;
++    private final Runnable mHideSeekSummary = () -> {
++        if (mSeekSummaryShowing) {
++            mSeekSummaryShowing = false;
++            showTopPill(null);
++        }
++    };
+     /**
+      * NEWTUBE(chapters, issue #13): above the seek bar while the controls are up and the bar is not
+      * being dragged - the playing chapter's title; a tap opens the Chapters list (ChaptersSheet).
+@@ -691,6 +700,10 @@
+         mTransport = findViewById(R.id.mobile_player_transport);
+         mOptionsRow = findViewById(R.id.mobile_player_options);
+         mTopPill = findViewById(R.id.mobile_player_top_pill);
++        if (mTopPill != null) {
++            mTopPill.setMaxWidth(Math.max(dp(180),
++                    getResources().getDisplayMetrics().widthPixels - dp(32)));
++        }
+         mLevelPill = findViewById(R.id.mobile_player_level_pill);
+         mLevelIcon = findViewById(R.id.mobile_player_level_icon);
+         mLevelBar = findViewById(R.id.mobile_player_level_bar);
+@@ -754,6 +767,10 @@
+         mWatchCommentsCount = findViewById(R.id.mobile_watch_comments_count);
+         mWatchChatEntry = findViewById(R.id.mobile_watch_chat_entry);
+         mScrubChapterView = findViewById(R.id.mobile_player_scrub_chapter);
++        if (mScrubChapterView != null) {
++            mScrubChapterView.setMaxWidth(Math.max(dp(180),
++                    getResources().getDisplayMetrics().widthPixels - dp(32)));
++        }
+         mChapterButton = findViewById(R.id.mobile_player_chapter);
+         mChapterButton.setOnClickListener(v -> showChaptersSheet());
+     }
+@@ -843,9 +860,8 @@
+         // a seek puts the controls away (the seek ripple takes the screen), anything else undoes
+         // the first tap's toggle.
+         mPlayerView.setInstantSingleTap(true);
+-        // NEWTUBE(hold-speed): press and hold the video = 2x for as long as the finger stays,
+-        // YouTube's gesture, with its firm buzz and a "2x" pill; letting go returns to the speed
+-        // that was chosen. Never saved as a speed.
++        // NEWTUBE(hold-speed): hold starts at 2x; horizontal movement adjusts it in 0.1x steps.
++        // A normal lift commits the final speed, while cancellation restores the previous speed.
+         mPlayerView.setHoldListener(new DoubleTapPlayerViewImpl.HoldListener() {
+             @Override
+             public boolean onHoldStart(float x, float y) {
+@@ -853,8 +869,17 @@
+             }
+ 
+             @Override
+-            public void onHoldEnd() {
+-                endHoldSpeed();
++            public void onHoldMove(float deltaX) {
++                updateHoldSpeedFromDrag(deltaX);
++            }
++
++            @Override
++            public void onHoldEnd(boolean cancelled) {
++                if (cancelled) {
++                    endHoldSpeed();
++                } else {
++                    commitHoldSpeed();
++                }
+             }
+         });
+         mPlayerView.setDoubleTapBeganListener(posX -> {
+@@ -957,6 +982,7 @@
+             @Override
+             public void onScrubStart(TimeBar timeBar, long position) {
+                 mScrubbing = true;
++                mScrubStartPosition = position;
+                 // Grabbing the bar definitively ends any double-tap seek burst: make sure the
+                 // release seek below resolves with the bounded default, not a leaked directional
+                 // NEXT/PREVIOUS_SYNC (see the seek-burst watchdog doc).
+@@ -978,6 +1004,9 @@
+                 if (!canceled) {
+                     setTextIfChanged(mPositionView, formatTime(position));
+                     updateChapterButton(position);
++                    if (position != mScrubStartPosition) {
++                        showSeekSummary(formatSeekSummary(mScrubStartPosition, position));
++                    }
+                 }
+                 if (!canceled && mExoPlayerController != null) {
+                     // Plain seek -> the player's mobile default, the bounded 5s/1s tolerance
+@@ -1695,6 +1724,7 @@
+         DownloadRegistry.instance(this).removeListener(mDownloadsListener);
+         MobileSheets.setPlayerShown(false, false);
+         cancelAutoHide();
++        Utils.removeCallbacks(mHideSeekSummary);
+         mOrientationHandBack.disarm();
+         updateOrientationHandBackListener();
+         hideRelatedSkeleton(); // cancels the pulse animator + pending timeout
+@@ -6996,7 +7026,7 @@
+                 }).start();
+     }
+ 
+-    /** While scrubbing: the pill above the bar - the time under the finger, then its chapter. */
++    /** While scrubbing: origin, current target, seek distance, then the target chapter if present. */
+     private void updateScrubLabel(long positionMs) {
+         if (mScrubChapterView == null) {
+             return;
+@@ -7004,8 +7034,17 @@
+ 
+         int index = chapterIndexAt(positionMs);
+         CharSequence title = index >= 0 ? mChapterVideos.get(index).title : null;
+-        String time = formatTime(positionMs);
+-        setTextIfChanged(mScrubChapterView, TextUtils.isEmpty(title) ? time : time + "   " + title);
++        String range = formatSeekSummary(mScrubStartPosition, positionMs);
++        setTextIfChanged(mScrubChapterView,
++                TextUtils.isEmpty(title) ? range : range + "   " + title);
++    }
++
++    /** Start -> target plus signed distance; the target is the seek position selected by the finger. */
++    private String formatSeekSummary(long startMs, long targetMs) {
++        long delta = targetMs - startMs;
++        String sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
++        return formatTime(startMs) + " → " + formatTime(targetMs)
++                + "  (" + sign + formatTime(Math.abs(delta)) + ")";
+     }
+ 
+     /**
+@@ -7037,6 +7076,8 @@
+         if (mTopPill == null) {
+             return;
+         }
++        mSeekSummaryShowing = false;
++        Utils.removeCallbacks(mHideSeekSummary);
+         if (text != null) {
+             setTextIfChanged(mTopPill, text);
+             mTopPill.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, iconRes, 0);
+@@ -7045,28 +7086,70 @@
+         fadePill(mTopPill, text != null);
+     }
+ 
+-    /** Press-and-hold speed: YouTube's. */
++    /** Show the completed seek's origin, target and signed distance briefly after the finger lifts. */
++    private void showSeekSummary(@NonNull CharSequence text) {
++        showTopPill(text);
++        mSeekSummaryShowing = true;
++        Utils.postDelayed(mHideSeekSummary, 1_800);
++    }
++
++    /** Press-and-hold speed: starts at 2.0x, then the horizontal drag adjusts it in 0.1x steps. */
+     private static final float HOLD_SPEED = 2f;
+-
+-    /**
+-     * A still finger on the video passed the long-press timeout: play at 2x until it lifts. Only
+-     * over local, non-live playback that is playing and slower than that; the controls step aside
+-     * like YouTube's and a pill says what is happening.
++    private static final int HOLD_SPEED_MIN_TENTHS = 1;
++    private static final int HOLD_SPEED_MAX_TENTHS = 100;
++    /** Each 2dp of horizontal travel changes the temporary speed by 0.1x. */
++    private static final int HOLD_SPEED_STEP_DP = 2;
++    private int mHoldSpeedTenths = 20;
++
++    /**
++     * A still finger on the video passed the long-press timeout: begin at 2x. The hold owns the
++     * gesture until release, and its horizontal drag changes the speed from 0.1x through 10.0x.
+      */
+     private boolean beginHoldSpeed() {
+         Video video = getVideo();
+         if (mExoPlayerController == null || mPlayer == null || mIsEnded || mIsInPip || mScrubbing
+                 || (mCastSessionManager != null && mCastSessionManager.isConnected())
+                 || (video != null && video.isLive)
+-                || !mExoPlayerController.getPlayWhenReady()
+-                || mExoPlayerController.getSpeed() >= HOLD_SPEED) {
++                || !mExoPlayerController.getPlayWhenReady()) {
+             return false;
+         }
++        mHoldSpeedTenths = 20;
+         mExoPlayerController.beginHoldSpeed(HOLD_SPEED);
+         Haptics.longPress(mPlayerView);
+         hideControls();
+-        showTopPill(getString(R.string.mobile_player_hold_speed), R.drawable.ic_player_hold_speed);
++        showTopPill(holdSpeedLabel(mHoldSpeedTenths), R.drawable.ic_player_hold_speed);
+         return true;
++    }
++
++    /** Convert cumulative finger travel into 0.1x steps, clamped to the requested 0.1x..10.0x range. */
++    private void updateHoldSpeedFromDrag(float deltaX) {
++        if (mExoPlayerController == null || !mExoPlayerController.isHoldSpeedOn()) {
++            return;
++        }
++        int steps = Math.round(deltaX / Math.max(1f, dp(HOLD_SPEED_STEP_DP)));
++        int tenths = Math.max(HOLD_SPEED_MIN_TENTHS,
++                Math.min(HOLD_SPEED_MAX_TENTHS, 20 + steps));
++        if (tenths == mHoldSpeedTenths) {
++            return;
++        }
++        mHoldSpeedTenths = tenths;
++        float speed = tenths / 10f;
++        mExoPlayerController.updateHoldSpeed(speed);
++        showTopPill(holdSpeedLabel(tenths), R.drawable.ic_player_hold_speed);
++    }
++
++    private String holdSpeedLabel(int tenths) {
++        return String.format(java.util.Locale.US, "%.1f×", tenths / 10f);
++    }
++
++    /** A normal lift commits the currently playing hold speed as the new selected speed. */
++    private void commitHoldSpeed() {
++        if (mExoPlayerController != null && mExoPlayerController.isHoldSpeedOn()) {
++            float speed = mExoPlayerController.getEffectiveSpeed();
++            mExoPlayerController.commitHoldSpeed();
++            savePerVideoSpeed(speed);
++        }
++        showTopPill(null);
+     }
+ 
+     private void endHoldSpeed() {
+@@ -7607,6 +7690,17 @@
+     private void applySpeed(float speed) {
+         setSpeed(speed);
+ 
++        savePerVideoSpeed(speed);
++
++        com.google.android.material.snackbar.Snackbar.make(
++                        findViewById(android.R.id.content),
++                        getString(R.string.mobile_speed_toast, speedLabel(speed)),
++                        com.google.android.material.snackbar.Snackbar.LENGTH_SHORT)
++                .show();
++    }
++
++    /** Mirror the TV player's close hook for the optional per-video speed memory. */
++    private void savePerVideoSpeed(float speed) {
+         Video video = getVideo();
+         if (video != null && PlayerData.instance(this).isSpeedPerVideoEnabled()) {
+             VideoStateService stateService = VideoStateService.instance(this);
+@@ -7615,12 +7709,6 @@
+                 stateService.save(new State(state.video, state.positionMs, state.durationMs, speed));
+             }
+         }
+-
+-        com.google.android.material.snackbar.Snackbar.make(
+-                        findViewById(android.R.id.content),
+-                        getString(R.string.mobile_speed_toast, speedLabel(speed)),
+-                        com.google.android.material.snackbar.Snackbar.LENGTH_SHORT)
+-                .show();
+     }
+ 
+     private void onCommentsEntryClicked() {
+--- a/smarttubetv/src/stmobile/java/com/newtube/mobile/player/Media3PlayerController.java
++++ b/smarttubetv/src/stmobile/java/com/newtube/mobile/player/Media3PlayerController.java
+@@ -1197,7 +1197,7 @@
+     @Nullable
+     private PlaybackParameters mHoldBase;
+ 
+-    /** The chosen speed - during a press-and-hold boost, the speed it returns to. */
++    /** The chosen speed - during a hold preview, the speed restored only if the gesture is cancelled. */
+     public float getSpeed() {
+         if (mHoldBase != null) {
+             return mHoldBase.speed;
+@@ -1227,10 +1227,9 @@
+     }
+ 
+     /**
+-     * NEWTUBE(hold-speed): play at {@code speed} while a finger holds the video (YouTube's
+-     * press-and-hold 2x). Temporary by design: no speed-changed event, so nothing persists it
+-     * (VideoStateController saves per-channel/per-video speeds from that event), and
+-     * {@link #getSpeed()} keeps answering the chosen speed for anything saved meanwhile.
++     * NEWTUBE(hold-speed): begin a hold preview at {@code speed}. The existing selected speed and
++     * pitch are retained in {@code mHoldBase} so cancellation can restore them. A normal lift
++     * commits the live speed through {@link #commitHoldSpeed()}.
+      */
+     public void beginHoldSpeed(float speed) {
+         if (mPlayer == null || speed <= 0) {
+@@ -1240,6 +1239,30 @@
+             mHoldBase = mPlayer.getPlaybackParameters();
+         }
+         mPlayer.setPlaybackParameters(withSpeed(mHoldBase, speed));
++    }
++
++    /** Update the live hold preview without changing the speed saved before the hold began. */
++    public void updateHoldSpeed(float speed) {
++        if (mPlayer == null || mHoldBase == null || speed < 0.1f || speed > 10f) {
++            return;
++        }
++        mPlayer.setPlaybackParameters(withSpeed(mHoldBase, speed));
++    }
++
++    /**
++     * A normal finger lift commits the speed currently playing (including the initial 2x) as the
++     * new chosen speed. Cancellation still uses {@link #endHoldSpeed()} to restore the old value.
++     */
++    public void commitHoldSpeed() {
++        if (mHoldBase == null) {
++            return;
++        }
++        float committedSpeed = mPlayer != null
++                ? mPlayer.getPlaybackParameters().speed : mHoldBase.speed;
++        mHoldBase = null;
++        if (mPlayer != null) {
++            mEventListener.onSpeedChanged(committedSpeed);
++        }
+     }
+ 
+     /** Back to the chosen speed and pitch after {@link #beginHoldSpeed}. */
+--- a/smarttubetv/src/stmobile/res/layout/activity_mobile_playback.xml
++++ b/smarttubetv/src/stmobile/res/layout/activity_mobile_playback.xml
+@@ -345,15 +345,14 @@
+                 android:layout_height="@dimen/mobile_player_bar_height"
+                 android:layout_gravity="bottom" />
+ 
+-            <!-- While the bar is dragged: the time under the finger and its chapter, in a pill above
+-                 the bar (the other controls step aside). -->
++            <!-- While seeking: start time -> target time, signed seek distance and target chapter. -->
+             <TextView
+                 android:id="@+id/mobile_player_scrub_chapter"
+                 style="@style/MobilePlayerPill"
+                 android:layout_gravity="bottom|center_horizontal"
+                 android:layout_marginBottom="@dimen/mobile_player_scrub_pill_margin"
+                 android:visibility="gone"
+-                tools:text="2:10:42   Dictionaries" />
++                tools:text="1:23 → 2:04 (+0:41)   Dictionaries" />
+ 
+             <!-- Top pill: "Release to cancel" while a drag rests where playback was, "2x" while
+                  press-and-hold speeds the video up. -->
